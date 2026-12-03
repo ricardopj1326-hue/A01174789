@@ -66,6 +66,9 @@
         <button id="btnInvertRoll" class="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 font-medium text-xs transition cursor-pointer" title="Invertir Izquierda / Derecha">
           Inv. Izq/Der
         </button>
+        <button id="btnSwapAxes" class="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 font-medium text-xs transition cursor-pointer" title="Intercambiar Lateral con Adelante/Atrás">
+          Intercambiar Lat &harr; Fron
+        </button>
         <button id="btnEnterVR" class="px-4 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-semibold text-sm transition cursor-pointer">
           Entrar a VR Pantalla Dividida
         </button>
@@ -255,6 +258,7 @@
         hasOrientationSample: false,
         invertPitch: false,
         invertRoll: false,
+        swapAxes: false,
         // Head anatomical basis in device coordinates, computed from gravity (World Up) at calibration
         headBasis: {
           F: [0, 0, -1],
@@ -309,6 +313,7 @@
         btnCalibrate: document.getElementById('btnCalibrate'),
         btnInvertPitch: document.getElementById('btnInvertPitch'),
         btnInvertRoll: document.getElementById('btnInvertRoll'),
+        btnSwapAxes: document.getElementById('btnSwapAxes'),
         btnEnterVR: document.getElementById('btnEnterVR'),
         btnRecord: document.getElementById('btnRecord'),
         btnExportCSV: document.getElementById('btnExportCSV'),
@@ -399,19 +404,26 @@
       function computeHeadBasisFromMatrix(r0) {
         // 3rd row of R0 is World Up (+Z_world) expressed in device coordinates
         let ux = r0[6], uy = r0[7], uz = r0[8];
-        // Head Forward = -Z_dev = (0, 0, -1). Project out forward component so U is perpendicular to F
-        const fx = 0, fy = 0, fz = -1;
-        const dotUF = ux * fx + uy * fy + uz * fz;
-        ux -= dotUF * fx;
-        uy -= dotUF * fy;
-        uz -= dotUF * fz;
-        const uLen = Math.hypot(ux, uy, uz);
-        if (uLen > 0.15) {
-          ux /= uLen; uy /= uLen; uz /= uLen;
+        const uLen0 = Math.hypot(ux, uy, uz);
+        if (uLen0 > 1e-4) {
+          ux /= uLen0; uy /= uLen0; uz /= uLen0;
         } else {
-          // Fallback if phone was lying completely flat
           ux = 0; uy = 1; uz = 0;
         }
+
+        // Head Forward = -Z_dev projected onto horizontal plane perpendicular to World Up U
+        let fx = 0, fy = 0, fz = -1;
+        const dotFU = fx * ux + fy * uy + fz * uz;
+        fx -= dotFU * ux;
+        fy -= dotFU * uy;
+        fz -= dotFU * uz;
+        const fLen = Math.hypot(fx, fy, fz);
+        if (fLen > 0.15) {
+          fx /= fLen; fy /= fLen; fz /= fLen;
+        } else {
+          fx = 0; fy = 0; fz = -1;
+        }
+
         // Right = F x U
         const rx = fy * uz - fz * uy;
         const ry = fz * ux - fx * uz;
@@ -423,25 +435,39 @@
         };
       }
 
-      // Extract head-centered pitch (forward/back), roll (left/right), yaw (turn) from relative matrix R_rel = R0^T * R
+      // Extract gravity-invariant posture tilt (pitch, roll) so turning the head left/right (yaw) never counts as leaning!
       function getRelativeHeadAngles(rRel) {
         const r2d = 180 / Math.PI;
+        const { F, U, R } = state.headBasis;
+
+        // Current World Up vector in device coordinates = 3rd row of state.currentMat
+        const gx = state.currentMat[6], gy = state.currentMat[7], gz = state.currentMat[8];
+        const gU = gx * U[0] + gy * U[1] + gz * U[2];
+        const gF = gx * F[0] + gy * F[1] + gz * F[2];
+        const gR = gx * R[0] + gy * R[1] + gz * R[2];
+
+        // Pure tilt relative to vertical gravity (completely immune to horizontal head turning / yaw)
+        let pitch = Math.atan2(-gF, gU) * r2d; // + = adelante, - = atrás
+        let roll  = Math.atan2(-gR, gU) * r2d; // + = derecha, - = izquierda
+
+        // Yaw (head turn around World Up) for display only
         const trace = Math.max(-1, Math.min(3, rRel[0] + rRel[4] + rRel[8]));
         const theta = Math.acos(Math.max(-1, Math.min(1, (trace - 1) / 2)));
-        let rx = 0, ry = 0, rz = 0;
+        let yaw = 0;
         if (theta > 1e-4) {
           const sinT = 2 * Math.sin(theta);
           const scale = (theta * r2d) / (Math.abs(sinT) > 1e-4 ? sinT : 1e-4);
-          rx = (rRel[7] - rRel[5]) * scale;
-          ry = (rRel[2] - rRel[6]) * scale;
-          rz = (rRel[3] - rRel[1]) * scale;
+          const rx = (rRel[7] - rRel[5]) * scale;
+          const ry = (rRel[2] - rRel[6]) * scale;
+          const rz = (rRel[3] - rRel[1]) * scale;
+          yaw = rx * U[0] + ry * U[1] + rz * U[2];
         }
 
-        const { F, U, R } = state.headBasis;
-        let pitch = -(rx * R[0] + ry * R[1] + rz * R[2]); // + = adelante, - = atrás
-        let roll  =  (rx * F[0] + ry * F[1] + rz * F[2]); // + = derecha, - = izquierda
-        let yaw   =  (rx * U[0] + ry * U[1] + rz * U[2]); // giro izquierda/derecha
-
+        if (state.swapAxes) {
+          const tmp = pitch;
+          pitch = roll;
+          roll = tmp;
+        }
         if (state.invertPitch) pitch = -pitch;
         if (state.invertRoll)  roll  = -roll;
         return { pitch, roll, yaw };
@@ -1095,6 +1121,12 @@
       el.btnInvertRoll.addEventListener('click', () => {
         state.invertRoll = !state.invertRoll;
         el.btnInvertRoll.className = state.invertRoll
+          ? 'px-3 py-2.5 rounded-xl bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-semibold text-xs transition cursor-pointer'
+          : 'px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 font-medium text-xs transition cursor-pointer';
+      });
+      el.btnSwapAxes.addEventListener('click', () => {
+        state.swapAxes = !state.swapAxes;
+        el.btnSwapAxes.className = state.swapAxes
           ? 'px-3 py-2.5 rounded-xl bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-semibold text-xs transition cursor-pointer'
           : 'px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 font-medium text-xs transition cursor-pointer';
       });
