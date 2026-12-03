@@ -60,6 +60,12 @@
         <button id="btnCalibrate" class="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 font-semibold text-sm transition cursor-pointer">
           Calibrar (Cero)
         </button>
+        <button id="btnInvertPitch" class="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 font-medium text-xs transition cursor-pointer" title="Invertir Adelante / Atrás">
+          Inv. Adelante/Atrás
+        </button>
+        <button id="btnInvertRoll" class="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 font-medium text-xs transition cursor-pointer" title="Invertir Izquierda / Derecha">
+          Inv. Izq/Der
+        </button>
         <button id="btnEnterVR" class="px-4 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-semibold text-sm transition cursor-pointer">
           Entrar a VR Pantalla Dividida
         </button>
@@ -247,6 +253,14 @@
         currentMat: [1, 0, 0, 0, 1, 0, 0, 0, 1],
         zeroMatInv: [1, 0, 0, 0, 1, 0, 0, 0, 1], // transpose of baseline rotation matrix
         hasOrientationSample: false,
+        invertPitch: false,
+        invertRoll: false,
+        // Head anatomical basis in device coordinates, computed from gravity (World Up) at calibration
+        headBasis: {
+          F: [0, 0, -1],
+          U: [0, 1, 0],
+          R: [1, 0, 0]
+        },
         ori: { yaw: 0, pitch: 0, roll: 0 },
 
         // Gyroscope (rad/s)
@@ -293,6 +307,8 @@
         btnStartSensors: document.getElementById('btnStartSensors'),
         btnSimulator: document.getElementById('btnSimulator'),
         btnCalibrate: document.getElementById('btnCalibrate'),
+        btnInvertPitch: document.getElementById('btnInvertPitch'),
+        btnInvertRoll: document.getElementById('btnInvertRoll'),
         btnEnterVR: document.getElementById('btnEnterVR'),
         btnRecord: document.getElementById('btnRecord'),
         btnExportCSV: document.getElementById('btnExportCSV'),
@@ -379,24 +395,37 @@
         ];
       }
 
-      // Extract head-centered pitch (nod), roll (lateral lean), yaw (turn) from relative matrix R_rel = R0^T * R
+      // Compute anatomical head basis (Forward, Up, Right) in device coordinates using World Up from baseline matrix R0
+      function computeHeadBasisFromMatrix(r0) {
+        // 3rd row of R0 is World Up (+Z_world) expressed in device coordinates
+        let ux = r0[6], uy = r0[7], uz = r0[8];
+        // Head Forward = -Z_dev = (0, 0, -1). Project out forward component so U is perpendicular to F
+        const fx = 0, fy = 0, fz = -1;
+        const dotUF = ux * fx + uy * fy + uz * fz;
+        ux -= dotUF * fx;
+        uy -= dotUF * fy;
+        uz -= dotUF * fz;
+        const uLen = Math.hypot(ux, uy, uz);
+        if (uLen > 0.15) {
+          ux /= uLen; uy /= uLen; uz /= uLen;
+        } else {
+          // Fallback if phone was lying completely flat
+          ux = 0; uy = 1; uz = 0;
+        }
+        // Right = F x U
+        const rx = fy * uz - fz * uy;
+        const ry = fz * ux - fx * uz;
+        const rz = fx * uy - fy * ux;
+        return {
+          F: [fx, fy, fz],
+          U: [ux, uy, uz],
+          R: [rx, ry, rz]
+        };
+      }
+
+      // Extract head-centered pitch (forward/back), roll (left/right), yaw (turn) from relative matrix R_rel = R0^T * R
       function getRelativeHeadAngles(rRel) {
         const r2d = 180 / Math.PI;
-        const screenAngle = (screen.orientation && typeof screen.orientation.angle === 'number')
-          ? screen.orientation.angle
-          : (typeof window.orientation === 'number' ? ((window.orientation + 360) % 360) : 0);
-
-        // In device frame: +Z points out of screen (toward user's face), +Y is top in portrait, +X is right in portrait.
-        // Rotate device frame into anatomical head frame based on screen orientation (90 / 270 for landscape VR).
-        // Head axes: Forward = -Z_dev (away from face).
-        // Extract small-angle / quaternion-safe rotation components around head axes:
-        // Around device X (rRel[7], rRel[5]), device Y (rRel[2], rRel[6]), device Z (rRel[3], rRel[1])
-        const rotDevX = Math.atan2(rRel[7], rRel[8]) * r2d;
-        const rotDevY = Math.atan2(-rRel[6], Math.hypot(rRel[7], rRel[8])) * r2d;
-        const rotDevZ = Math.atan2(rRel[3], rRel[0]) * r2d;
-
-        // Actually use exact skew-symmetric / axis-angle decomposition from R_rel (100% gimbal-lock free for any mounting!)
-        // For small/moderate head tilts around calibrated baseline, the rotation vector (rx, ry, rz) in device coordinates is:
         const trace = Math.max(-1, Math.min(3, rRel[0] + rRel[4] + rRel[8]));
         const theta = Math.acos(Math.max(-1, Math.min(1, (trace - 1) / 2)));
         let rx = 0, ry = 0, rz = 0;
@@ -408,29 +437,13 @@
           rz = (rRel[3] - rRel[1]) * scale;
         }
 
-        // Map device-frame rotation vector (rx, ry, rz) to anatomical head (pitch, roll, yaw)
-        // Portrait (0°):   pitch = rx (nod), roll = -rz (head tilt ear-to-shoulder when upright), yaw = ry (turn left/right)
-        // Landscape (90°): phone rotated 90° CCW -> top of phone points LEFT (-X_head), right of phone points UP (+Y_head)
-        // Landscape (270°): phone rotated 90° CW -> top of phone points RIGHT (+X_head), right of phone points DOWN (-Y_head)
-        let pitch, roll, yaw;
-        if (screenAngle === 90) {
-          pitch = -ry;
-          roll = -rz;
-          yaw = rx;
-        } else if (screenAngle === 270) {
-          pitch = ry;
-          roll = -rz;
-          yaw = -rx;
-        } else if (screenAngle === 180) {
-          pitch = -rx;
-          roll = -rz;
-          yaw = -ry;
-        } else {
-          // Portrait upright (0°): phone vertical in front of face
-          pitch = rx;
-          roll = -rz;
-          yaw = ry;
-        }
+        const { F, U, R } = state.headBasis;
+        let pitch = -(rx * R[0] + ry * R[1] + rz * R[2]); // + = adelante, - = atrás
+        let roll  =  (rx * F[0] + ry * F[1] + rz * F[2]); // + = derecha, - = izquierda
+        let yaw   =  (rx * U[0] + ry * U[1] + rz * U[2]); // giro izquierda/derecha
+
+        if (state.invertPitch) pitch = -pitch;
+        if (state.invertRoll)  roll  = -roll;
         return { pitch, roll, yaw };
       }
 
@@ -440,6 +453,7 @@
 
       function calibrateZero() {
         state.zeroMatInv = transpose3x3(state.currentMat);
+        state.headBasis = computeHeadBasisFromMatrix(state.currentMat);
         state.ori = { yaw: 0, pitch: 0, roll: 0 };
         state.vel = { x: 0, y: 0, z: 0 };
         state.momentum.mag = 0;
@@ -562,6 +576,7 @@
         if (!state.hasOrientationSample) {
           state.hasOrientationSample = true;
           state.zeroMatInv = transpose3x3(state.currentMat);
+          state.headBasis = computeHeadBasisFromMatrix(state.currentMat);
         }
       }
 
@@ -1071,6 +1086,18 @@
       el.btnStartSensors.addEventListener('click', enablePhoneSensors);
       el.btnSimulator.addEventListener('click', toggleSimulator);
       el.btnCalibrate.addEventListener('click', calibrateZero);
+      el.btnInvertPitch.addEventListener('click', () => {
+        state.invertPitch = !state.invertPitch;
+        el.btnInvertPitch.className = state.invertPitch
+          ? 'px-3 py-2.5 rounded-xl bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-semibold text-xs transition cursor-pointer'
+          : 'px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 font-medium text-xs transition cursor-pointer';
+      });
+      el.btnInvertRoll.addEventListener('click', () => {
+        state.invertRoll = !state.invertRoll;
+        el.btnInvertRoll.className = state.invertRoll
+          ? 'px-3 py-2.5 rounded-xl bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-semibold text-xs transition cursor-pointer'
+          : 'px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 font-medium text-xs transition cursor-pointer';
+      });
       el.btnEnterVR.addEventListener('click', enterVR);
       el.btnVrExit.addEventListener('click', exitVR);
       el.btnVrCalibrate.addEventListener('click', calibrateZero);
