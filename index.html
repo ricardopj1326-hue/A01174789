@@ -376,11 +376,12 @@
         const cb = Math.cos(b), sb = Math.sin(b);
         const cg = Math.cos(g), sg = Math.sin(g);
 
-        // R = Rz(a) * Rx(b) * Ry(g)
+        // Exact W3C R = Rz(a) * Rx(b) * Ry(g)
+        // Row 3 (-cb*sg, sb, cb*cg) is World Up in device coords and is 100% independent of alpha (head yaw)
         return [
-          ca * cg - sa * sb * sg, -ca * sg - sa * sb * cg, -sa * cb,
-          cb * sg,                 cb * cg,                -sb,
-          sa * cg + ca * sb * sg, -sa * sg + ca * sb * cg,  ca * cb
+          ca * cg - sa * sb * sg, -sa * cb, ca * sg + sa * sb * cg,
+          sa * cg + ca * sb * sg,  ca * cb, sa * sg - ca * sb * cg,
+         -cb * sg,                 sb,      cb * cg
         ];
       }
 
